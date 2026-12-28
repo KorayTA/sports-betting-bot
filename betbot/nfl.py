@@ -72,6 +72,13 @@ def build(events: list) -> dict:
             "weather": wind(*OUTDOOR[h], kickoff(e)) if outdoors else None,
         }
     week = max((g["week"] for g in games.values() if g["week"]), default=None)
+    # Loaded games can span two NFL weeks, so each team gets the week of its next game.
+    team_week = {}
+    for e in sorted(events, key=kickoff):
+        g = games[e["id"]]
+        if g["week"]:
+            team_week.setdefault(g["home"], g["week"])
+            team_week.setdefault(g["away"], g["week"])
 
     stats = nfl.load_player_stats([season - 1, season]).with_columns(
         (pl.col("rushing_tds").fill_null(0) + pl.col("receiving_tds").fill_null(0)).alias("touchdowns")
@@ -98,17 +105,24 @@ def build(events: list) -> dict:
             "week", "attempts", descending=True).iter_rows(named=True):
         last_qb.setdefault(r["team"], r["player_display_name"])
 
-    injuries = {}
+    injuries, posted = {}, set()
     try:
         inj = nfl.load_injuries([season])
-        for r in inj.filter(pl.col("week") == week).iter_rows(named=True) if week else []:
-            if r["team"] in playing and (r["report_status"] or "Did Not" in (r["practice_status"] or "")):
+        for r in inj.filter(pl.col("week").is_in(list(team_week.values()))).iter_rows(named=True):
+            if r["week"] != team_week.get(r["team"]):
+                continue
+            posted.add(r["week"])
+            if (r["report_status"] or "Did Not" in (r["practice_status"] or "")):
                 injuries[f"{norm(r['full_name'])}|{r['team']}"] = {
                     "name": r["full_name"], "team": r["team"], "pos": r["position"],
                     "status": r["report_status"], "practice": r["practice_status"],
                     "injury": r["report_primary_injury"] or r["practice_primary_injury"]}
     except Exception:  # the injury file can lag at the start of a week
         pass
+
+    missing = sorted(set(team_week.values()) - posted)
+    report = "current" if posted and not missing else \
+        f"not posted yet for week {', '.join(map(str, missing)) or week}"
 
     use = {k: s["use"] for k, s in STATS.items()}
     players = {}
@@ -135,7 +149,7 @@ def build(events: list) -> dict:
 
     return {
         "season": season, "week": week, "stats_through": f"{season} week {this_year['week'].max()}",
-        "injury_report": "current" if injuries else f"not posted yet for week {week}",
+        "injury_report": report,
         "games": games, "allowed": allowed, "players": by_name, "injuries": injuries,
         "qb_change": {t: {"now": qb1[t], "last_game": last_qb[t]} for t in playing
                       if t in qb1 and t in last_qb and norm(qb1[t]) != norm(last_qb[t])},

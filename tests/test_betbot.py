@@ -316,3 +316,44 @@ def test_check_lists_sports_in_season(monkeypatch, capsys):
     monkeypatch.setenv("ODDS_API_KEY", "x")
     monkeypatch.setattr(odds.requests, "get", lambda *a, **k: Reply(200, [{"key": "basketball_nba", "active": True}]))
     assert cli.main(["check"]) == 0 and "In season now: nba" in capsys.readouterr().out
+
+
+def test_injuries_use_each_games_own_week(monkeypatch):
+    """A Monday game and the next Sunday's games are in different NFL weeks."""
+    import polars as pl
+
+    hurt = lambda week, team, name: {"week": week, "team": team, "full_name": name, "position": "WR",
+                                     "report_status": "Questionable", "practice_status": None,
+                                     "report_primary_injury": "Ribs", "practice_primary_injury": None}
+
+    class Fake:
+        def load_schedules(self, seasons):
+            return pl.DataFrame([
+                {"home_team": "DET", "away_team": "NYG", "gameday": "2026-12-28", "week": 16},
+                {"home_team": "CHI", "away_team": "DET", "gameday": "2027-01-03", "week": 17}])
+
+        def load_player_stats(self, seasons):
+            cols = dict.fromkeys(["rushing_tds", "receiving_tds", "season", "week", "attempts"], pl.Int64)
+            cols |= dict.fromkeys(["opponent_team", "position_group", "team", "player_id",
+                                   "player_display_name"], pl.String)
+            cols |= {s: pl.Float64 for s in nfl.STATS if s != "touchdowns"}
+            cols |= {s["use"]: pl.Float64 for s in nfl.STATS.values() if s["use"] and s["use"] not in cols}
+            return pl.DataFrame(schema=cols)
+
+        def load_rosters(self, seasons):
+            return pl.DataFrame(schema={"gsis_id": pl.String, "team": pl.String, "status": pl.String, "week": pl.Int64})
+
+        def load_depth_charts(self, seasons):
+            return pl.DataFrame(schema={"pos_abb": pl.String, "pos_rank": pl.Int64, "team": pl.String,
+                                        "player_name": pl.String, "dt": pl.String})
+
+        def load_injuries(self, seasons):
+            return pl.DataFrame([hurt(16, "NYG", "Monday Guy"), hurt(17, "CHI", "Sunday Guy")])
+
+    monkeypatch.setattr(nfl, "_load", Fake)
+    monkeypatch.setattr(nfl, "wind", lambda *a: None)
+    event = lambda i, home, away, when: {"id": i, "home_team": home, "away_team": away, "commence_time": when}
+    ctx = nfl.build([
+        event("mon", "Detroit Lions", "New York Giants", "2026-12-29T01:15:00Z"),
+        event("sun", "Chicago Bears", "Detroit Lions", "2027-01-03T21:25:00Z")])
+    assert set(ctx["injuries"]) == {"monday guy|NYG", "sunday guy|CHI"}
