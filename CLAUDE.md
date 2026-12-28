@@ -8,4 +8,4 @@ Parlay research for any sport The Odds API covers. Python (`betbot/`) owns the m
 - `tests/fake_odds.py` makes invented prices for tests. Never show them as real.
 - To add a sport, add it to `sports` in `config.json`. Stats and injuries are only built in for the NFL.
 
-Not built yet: closing odds, schedule, Telegram, dashboard. `HANDOFF.md` has the current status and next steps.
+Telegram goes through Jarvis. A daily check (`betbot auto`) starts the automatic review. Not built yet: closing odds, dashboard. `HANDOFF.md` has the current status and next steps.

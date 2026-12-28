@@ -157,7 +157,14 @@ def plan(sports: list, days: str, quick: bool, games: list | None = None):
     return chosen, cost_of(chosen, quick), empty
 
 
-def refresh(chosen: list, quick: bool) -> dict:
+def credits_left() -> int | None:
+    """Free: the sports list costs nothing but still reports the balance."""
+    _, left = _get("/")
+    return None if left is None else int(float(left))
+
+
+def refresh(chosen: list, quick: bool, props: dict | None = None) -> dict:
+    """props limits which games get extra markets: {event id: [market, ...]}."""
     common = {"regions": config()["region"], "oddsFormat": "decimal"}
     events = {e["id"]: {**e, "bookmakers": []} for e in chosen}
     failed, left = [], None
@@ -178,10 +185,11 @@ def refresh(chosen: list, quick: bool) -> dict:
     if not quick:
         for e in chosen:
             s = sport(e["sport"])
-            if not s["props"]:
+            markets = s["props"] if props is None else props.get(e["id"])
+            if not markets:
                 continue
             try:
-                extra, rem = _get(f"/{s['key']}/events/{e['id']}/odds", markets=",".join(s["props"]), **common)
+                extra, rem = _get(f"/{s['key']}/events/{e['id']}/odds", markets=",".join(markets), **common)
             except BetbotError as err:
                 failed.append(f"{e['away_team']} vs {e['home_team']} props: {err}")
                 continue

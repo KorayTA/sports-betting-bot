@@ -6,6 +6,7 @@
   "min_books": 3,
   "max_legs_per_game": 1,
   "max_credits_per_refresh": 120,
+  "paper": {"daily_credits": 10, "reserve": 150, "max_tickets": 3},
   "sports": {
     "nfl": {
       "key": "americanfootball_nfl",

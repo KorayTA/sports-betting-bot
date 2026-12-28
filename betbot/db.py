@@ -4,6 +4,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 
+from . import odds
 from .settings import DATA, BetbotError
 
 SCHEMA = """
@@ -35,6 +36,9 @@ def connect() -> sqlite3.Connection:
     con = sqlite3.connect(DATA / "bets.db")
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
+    if "paper" not in [r["name"] for r in con.execute("PRAGMA table_info(tickets)")]:
+        with con:  # practice tickets nobody bets; added as a column so old rows stay as they are
+            con.execute("ALTER TABLE tickets ADD COLUMN paper INTEGER NOT NULL DEFAULT 0")
     return con
 
 
@@ -64,13 +68,13 @@ def _check_notes(draft: dict, notes: dict, known: dict) -> None:
         raise BetbotError("Fix the notes before logging. " + "; ".join(problems))
 
 
-def _add_ticket(con, draft, summary, kind, pair=None, note=None) -> int:
+def _add_ticket(con, draft, summary, kind, pair=None, note=None, paper=False) -> int:
     return con.execute(
-        "INSERT INTO tickets (created_at,odds_at,sports,kind,pair_id,request,idea,summary,stake,est_payout,hit)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO tickets (created_at,odds_at,sports,kind,pair_id,request,idea,summary,stake,est_payout,hit,paper)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (now(), draft["odds_at"], ",".join(sorted({x["sport"] for x in draft["legs"]})), kind, pair,
          json.dumps(draft["request"]), draft.get("idea"), note, summary["stake"], summary["payout"],
-         summary["hit"])).lastrowid
+         summary["hit"], int(paper))).lastrowid
 
 
 def _add_leg(con, tid, x, role, w, from_user=False):
@@ -81,7 +85,7 @@ def _add_leg(con, tid, x, role, w, from_user=False):
     con.execute(f"INSERT INTO legs ({','.join(row)}) VALUES ({','.join('?' * len(row))})", list(row.values()))
 
 
-def save(draft: dict, notes: dict, current: list, others: list, baseline: tuple | None) -> int:
+def save(draft: dict, notes: dict, current: list, others: list, baseline: tuple | None, paper: bool = False) -> int:
     """notes: {"summary", "legs": {id: {reason, ai_hit, risk, sources}}, "rejected": {id: {reason, ai_hit, sources}}}
 
     baseline is (picks, summary) for the same request built with no research, kept for comparison.
@@ -91,7 +95,7 @@ def save(draft: dict, notes: dict, current: list, others: list, baseline: tuple 
     mine = set(draft["request"].get("include", []))
     done = {x["id"] for x in draft["legs"]} | set(notes.get("rejected", {}))
     with closing(connect()) as con, con:
-        tid = _add_ticket(con, draft, draft["summary"], "researched", note=notes.get("summary"))
+        tid = _add_ticket(con, draft, draft["summary"], "researched", note=notes.get("summary"), paper=paper)
         for x in draft["legs"]:
             _add_leg(con, tid, x, "ticket", notes["legs"][x["id"]], x["id"] in mine)
         for i, w in notes.get("rejected", {}).items():
@@ -102,7 +106,7 @@ def save(draft: dict, notes: dict, current: list, others: list, baseline: tuple 
         if baseline:
             picks, summary = baseline
             pair = _add_ticket(con, {**draft, "legs": picks, "idea": None}, summary, "math_only", tid,
-                               "Same request, no research. For comparison only.")
+                               "Same request, no research. For comparison only.", paper)
             for x in picks:
                 _add_leg(con, pair, x, "ticket", {})
     return tid
@@ -118,8 +122,8 @@ def spent_this_month(when: datetime | None = None) -> float:
 
 def _update(sql: str, args: tuple, tid: int) -> None:
     with closing(connect()) as con, con:
-        if not con.execute(sql + " WHERE id=? AND kind='researched'", (*args, tid)).rowcount:
-            raise BetbotError(f"There is no ticket {tid}.")
+        if not con.execute(sql + " WHERE id=? AND kind='researched' AND paper=0", (*args, tid)).rowcount:
+            raise BetbotError(f"There is no real ticket {tid}. Paper tickets can't be marked as bet.")
 
 
 def placed(tid: int, stake: float, payout: float) -> None:
@@ -142,11 +146,19 @@ def cashed(tid: int, amount: float) -> None:
     _update("UPDATE tickets SET cashed_out=?", (amount,), tid)
 
 
-def tickets(limit: int = 20, kind: str = "researched") -> list:
+def paper_today() -> int:
+    """Researched paper tickets already saved for today's games."""
+    day = odds.bet_date(datetime.now(timezone.utc))
+    with closing(connect()) as con:
+        return sum(odds.bet_date(datetime.fromisoformat(r["created_at"])) == day for r in con.execute(
+            "SELECT created_at FROM tickets WHERE paper=1 AND kind='researched'"))
+
+
+def tickets(limit: int = 20, kind: str = "researched", paper: bool = False) -> list:
     with closing(connect()) as con:
         return [dict(r) for r in con.execute(
             "SELECT t.*, (SELECT COUNT(*) FROM legs WHERE ticket_id=t.id AND role='ticket') AS n"
-            " FROM tickets t WHERE kind=? ORDER BY id DESC LIMIT ?", (kind, limit))]
+            " FROM tickets t WHERE kind=? AND paper=? ORDER BY id DESC LIMIT ?", (kind, int(paper), limit))]
 
 
 def ticket(tid: int) -> tuple:

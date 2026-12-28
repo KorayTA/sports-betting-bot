@@ -1,9 +1,10 @@
 import argparse
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
-from . import context, db, grade, nfl, odds, pricing, ticket
+from . import context, db, grade, nfl, odds, paper, pricing, ticket
 from .settings import DATA, BetbotError, api_key, config, read_json, write_json
 
 DRAFT = DATA / "draft.json"
@@ -75,7 +76,9 @@ def c_status(a):
     else:
         print("Odds: none yet")
     print(f"Bet this month: ${db.spent_this_month():g} of ${cfg['monthly_cap']:g} cap")
-    print(f"Tickets logged: {len(db.tickets(100000))}. Results still to look up: {len(grade.pending())}")
+    print(f"Tickets logged: {len(db.tickets(100000))} real, {len(db.tickets(100000, paper=True))} paper. "
+          f"Results still to look up: {len(grade.pending())}")
+    print(f"Paper credits used today: {paper.spent_today()} of {cfg['paper']['daily_credits']}")
 
 
 def c_check(a):
@@ -103,6 +106,8 @@ def c_sports(a):
 
 
 def c_refresh(a):
+    if a.paper:
+        raise BetbotError("Paper odds are pulled by `betbot paper`, which keeps to the credit budget.")
     chosen, cost, empty = odds.plan(a.sports or config()["default_sports"], a.days, a.quick, a.games)
     print(f"{len(chosen)} games. This uses up to {cost} odds credits.")
     if empty:
@@ -183,7 +188,7 @@ def c_ticket(a):
     cfg = config()
     stake = a.stake or cfg["default_stake"]
     spent = db.spent_this_month()
-    if spent + stake > cfg["monthly_cap"]:
+    if not a.paper and spent + stake > cfg["monthly_cap"]:
         raise BetbotError(f"${stake:g} would pass your ${cfg['monthly_cap']:g} monthly cap (${spent:g} already bet). "
                           "Only you can change it, in config.json.")
     snap, _, legs = load()
@@ -206,6 +211,9 @@ def c_ticket(a):
 
 def c_save(a):
     cfg = config()
+    done = db.paper_today() if a.paper else 0
+    if done >= cfg["paper"]["max_tickets"]:
+        raise BetbotError(f"Today's {done} paper tickets are already logged.")
     draft = read_json(DRAFT, "There is no draft ticket. Run ticket first.")
     path = Path(a.notes)
     notes = read_json(path, f"Can't find the notes file {path}.")
@@ -224,14 +232,15 @@ def c_save(a):
         baseline = (picks, ticket.summary(picks, stake))
     except BetbotError:
         baseline = None
-    tid = db.save(draft, notes, legs, others[:60], baseline)
+    # Passed-over legs are kept once a day for paper tickets, not once per ticket.
+    tid = db.save(draft, notes, legs, [] if done else others[:60], baseline, a.paper)
     DRAFT.unlink()
-    print(f"Logged as ticket {tid}." + (" A math-only version was logged to compare against." if baseline else ""))
+    print(f"Logged as {'paper ' if a.paper else ''}ticket {tid}." + (" A math-only version was logged to compare against." if baseline else ""))
 
 
 def c_log(a):
     if a.id is None:
-        rows = db.tickets()
+        rows = db.tickets(paper=a.paper)
         if not rows:
             print("No tickets logged yet.")
         for t in rows:
@@ -241,7 +250,8 @@ def c_log(a):
                   f"${pay:,.0f}  {t['status']}, {end}")
         return
     t, legs = db.ticket(a.id)
-    print(f"Ticket {t['id']} ({t['kind'].replace('_', ' ')}): {t['status']}, {t['result'] or 'open'}. {t['summary'] or ''}")
+    status = "PAPER, never bet" if t["paper"] else t["status"]
+    print(f"Ticket {t['id']} ({t['kind'].replace('_', ' ')}): {status}, {t['result'] or 'open'}. {t['summary'] or ''}")
     if t["idea"]:
         print(f"Your idea: {t['idea']}")
     for x in legs:
@@ -266,6 +276,43 @@ def c_grade(a):
     left = grade.pending()
     if left:
         print(f"{len(left)} still need a result looked up. Run pending to list them.")
+
+
+def c_auto(a):
+    """Silent unless there is something to review. A scheduled check hands the text to Claude."""
+    n = grade.news(mark=a.mark)
+    if a.mark or not any(n.values()):
+        return
+    print(f"Automatic betting review: {n['graded']} newly graded legs, {n['pending']} waiting for a result.\n"
+          "Follow 'Automatic review' in PARLAY.md: look up anything in `betbot pending` and settle it, "
+          "read `betbot report` and `betbot log` for the finished tickets, update LESSONS.md as allowed there, "
+          "then send a short summary of the real tickets only, under 80 words.")
+
+
+def c_paper(a):
+    """The silent daily run: what Claude should do about paper tickets. Prints nothing if there is nothing."""
+    if a.mark:
+        grade.news(mark=True, practice=True)
+        return
+    steps = []
+    if not a.no_review and any(grade.news(practice=True).values()):
+        steps.append("Review first: follow 'Automatic review' in PARLAY.md for the paper results "
+                     "(`betbot grade`, `betbot pending`, `betbot settle`, `betbot --paper log`, LESSONS.md).")
+    done = db.paper_today()
+    if done < 2:  # two is enough; a rerun after a failure tops up to three at most
+        try:
+            snap = paper.pull()
+            games = sorted({f"{e['sport']}: {e['away_team']} vs {e['home_team']}" for e in snap["events"]
+                            if odds.kickoff(e) > datetime.now(timezone.utc)})
+            if not games:
+                raise BetbotError("Today's paper games have all started.")
+            steps.append(f"Then build {2 - done} to {config()['paper']['max_tickets'] - done} paper tickets as "
+                         "'Daily paper tickets' in PARLAY.md says. Games loaded:\n" + "\n".join(games))
+        except BetbotError as e:
+            print(f"No new paper tickets: {e}", file=sys.stderr)
+    if steps:
+        print("Daily paper run. Nobody reads this live and no message is sent. Read PARLAY.md and LESSONS.md.\n"
+              + "\n".join(steps))
 
 
 def c_pending(a):
@@ -314,6 +361,7 @@ def c_report(a):
         line(name, s)
     t, m = r["tickets"], r["money"]
     print(f"\nTickets won: researched {t['researched']['won']} of {t['researched']['settled']}, "
+          f"paper {t['paper']['won']} of {t['paper']['settled']}, "
           f"math only {t['math_only']['won']} of {t['math_only']['settled']}")
     print(f"Real money: {m['tickets']} finished bets, ${m['staked']:,.2f} in, ${m['returned']:,.2f} back")
 
@@ -338,6 +386,7 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(prog="betbot")
+    p.add_argument("--paper", action="store_true", help="work on paper tickets, with their own odds files")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add(name, fn, text):
@@ -384,6 +433,11 @@ def main(argv=None):
     s.add_argument("id", type=int)
     s.add_argument("--amount", type=float, required=True)
     add("grade", c_grade, "grade finished legs automatically")
+    s = add("auto", c_auto, "grade, and say if there is anything to review")
+    s.add_argument("--mark", action="store_true", help="record that the review was queued")
+    s = add("paper", c_paper, "pull today's paper odds and say what to do")
+    s.add_argument("--mark", action="store_true", help="record that paper results were reviewed")
+    s.add_argument("--no-review", action="store_true", help="a real review is already queued")
     s = add("pending", c_pending, "finished legs that need a result looked up")
     s.add_argument("--all", action="store_true", help="include legs that were only passed over")
     s = add("settle", c_settle, "record looked-up results from a JSON file")
@@ -393,11 +447,18 @@ def main(argv=None):
     s.add_argument("id", type=int)
 
     a = p.parse_args(argv)
+    global DRAFT
+    kept = odds.SNAPSHOT, context.CONTEXT, DRAFT
+    if a.paper or a.cmd == "paper":
+        odds.SNAPSHOT, context.CONTEXT, DRAFT = (
+            paper.folder() / n for n in ("odds_latest.json", "context.json", "draft.json"))
     try:
         a.fn(a)
     except BetbotError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
+    finally:
+        odds.SNAPSHOT, context.CONTEXT, DRAFT = kept
     return 0
 
 

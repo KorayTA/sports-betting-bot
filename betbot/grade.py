@@ -2,10 +2,10 @@
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
-from . import nfl, odds
+from . import db, nfl, odds, paper
 from .db import connect, now
 from .model import MARKET_STAT
-from .settings import BetbotError
+from .settings import BetbotError, read_json, write_json
 
 FINISHED_AFTER = timedelta(hours=4)
 
@@ -39,7 +39,8 @@ def grade_player_leg(leg: dict, actual: float) -> str:
 
 def _open_legs(con) -> list:
     cutoff = datetime.now(timezone.utc) - FINISHED_AFTER
-    return [dict(r) for r in con.execute("SELECT * FROM legs WHERE result IS NULL")
+    return [dict(r) for r in con.execute(
+                "SELECT l.*, t.paper FROM legs l JOIN tickets t ON t.id=l.ticket_id WHERE l.result IS NULL")
             if datetime.fromisoformat(r["kickoff"].replace("Z", "+00:00")) < cutoff]
 
 
@@ -106,11 +107,12 @@ def grade_all() -> dict:
         recent = datetime.now(timezone.utc) - timedelta(days=3)
         rest = [x for x in legs if x["sport"] != "nfl" and not x["player"]
                 and datetime.fromisoformat(x["kickoff"].replace("Z", "+00:00")) > recent]
-        for key in {x["sport_key"] for x in rest}:
+        real = {x["sport_key"] for x in rest if not x["paper"]}
+        for key in sorted({x["sport_key"] for x in rest}, key=lambda k: (k not in real, k)):
             if key.startswith(("mma_", "boxing_")):
                 continue  # no results feed for fights
             try:
-                scores = odds.final_scores(key)
+                scores = paper.scores(key, [x for x in rest if x["sport_key"] == key], key in real)
             except BetbotError as e:
                 notes.append(f"{key}: {e}")
                 continue
@@ -126,7 +128,7 @@ def pending(everything: bool = False) -> list:
     with closing(connect()) as con:
         rows = [x for x in _open_legs(con) if everything or x["role"] != "other"]
     seen = {}
-    for x in rows:
+    for x in sorted(rows, key=lambda x: x["paper"]):  # a leg on a real ticket counts as real
         seen.setdefault((x["event_id"], x["leg_id"]), x)
     return sorted(seen.values(), key=lambda x: (x["kickoff"], x["game"]))
 
@@ -180,6 +182,25 @@ def _settle_tickets(con) -> None:
             con.execute("UPDATE tickets SET result=? WHERE id=?", (result, t["id"]))
 
 
+def news(mark: bool = False, practice: bool = False) -> dict:
+    """Grade what can be graded, then count what the automatic review hasn't been told about yet.
+
+    Real and paper tickets are counted apart, so paper results never cause a message.
+    """
+    grade_all()
+    with closing(connect()) as con:
+        graded = [f"g{r['id']}" for r in con.execute(
+            "SELECT l.id FROM legs l JOIN tickets t ON t.id=l.ticket_id"
+            " WHERE l.result IS NOT NULL AND l.role != 'other' AND t.paper=?", (int(practice),))]
+    waiting = [f"{'q' if practice else 'p'}{x['leg_id']}" for x in pending() if x["paper"] == int(practice)]
+    path = db.DATA / "auto.json"
+    seen = set(read_json(path, "")["seen"]) if path.exists() else set()
+    fresh = {"graded": len(set(graded) - seen), "pending": len(set(waiting) - seen)}
+    if mark:
+        write_json(path, {"seen": sorted(seen | set(graded) | set(waiting))})
+    return fresh
+
+
 # ---------- report ----------
 
 def _score(legs: list, field: str) -> dict | None:
@@ -195,7 +216,7 @@ def _score(legs: list, field: str) -> dict | None:
 def report() -> dict:
     with closing(connect()) as con:
         rows = [dict(r) for r in con.execute(
-            "SELECT l.*, t.kind FROM legs l JOIN tickets t ON t.id=l.ticket_id WHERE l.result IN ('won','lost')")]
+            "SELECT l.*, t.kind, t.paper FROM legs l JOIN tickets t ON t.id=l.ticket_id WHERE l.result IN ('won','lost')")]
         tickets = [dict(r) for r in con.execute("SELECT * FROM tickets")]
     # The same leg can sit on several tickets. Count it once, keeping the row with Claude's estimate.
     unique = {}
@@ -206,6 +227,8 @@ def report() -> dict:
              ((0, 0.4), (0.4, 0.5), (0.5, 0.6), (0.6, 0.7), (0.7, 0.8), (0.8, 1.01))) if s]
     judged = [x for x in legs if x["ai_hit"] is not None]
     modeled = [x for x in legs if x["model_hit"] is not None]
+    # Paper tickets repeat legs, so each counts once per role.
+    rows = list({(x["leg_id"], x["role"], x["kind"]): x for x in sorted(rows, key=lambda x: x["id"])}.values())
     by_role = {role: _score([x for x in rows if x["role"] == role and x["kind"] == kind], "hit")
                for role, kind in (("ticket", "researched"), ("rejected", "researched"))}
     by_role["math_only"] = _score([x for x in rows if x["kind"] == "math_only"], "hit")
@@ -218,8 +241,11 @@ def report() -> dict:
         "model_vs_books": {"books": _score(modeled, "hit"), "model": _score(modeled, "model_hit")},
         "by_role": by_role,
         "by_sport": {s: _score([x for x in legs if x["sport"] == s], "hit") for s in sorted({x["sport"] for x in legs})},
-        "tickets": {k: {"won": sum(t["result"] == "won" for t in tickets if t["kind"] == k),
-                        "settled": sum(t["result"] in ("won", "lost") for t in tickets if t["kind"] == k)}
-                    for k in ("researched", "math_only")},
+        "tickets": {name: {"won": sum(t["result"] == "won" for t in group),
+                           "settled": sum(t["result"] in ("won", "lost") for t in group)}
+                    for name, group in (
+                        ("researched", [t for t in tickets if t["kind"] == "researched" and not t["paper"]]),
+                        ("paper", [t for t in tickets if t["kind"] == "researched" and t["paper"]]),
+                        ("math_only", [t for t in tickets if t["kind"] == "math_only"]))},
         "money": {"tickets": len(placed), "staked": sum(t["placed_stake"] for t in placed), "returned": back},
     }

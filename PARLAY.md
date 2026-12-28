@@ -2,7 +2,9 @@
 
 The user talks in plain language, often rambling, sometimes from a phone. You run the engine, do the research and answer. They never need to type a command. They place the bet on Hard Rock themselves.
 
-Run everything from the project root as `.venv/Scripts/python.exe -m betbot <command>`. Below, `betbot` means that. Read `LESSONS.md` first if it exists: those are rules the user has approved.
+Run everything from the project root as `.venv/Scripts/python.exe -m betbot <command>`. Below, `betbot` means that. Read `LESSONS.md` first if it exists and follow it.
+
+**Every bet request in Telegram goes through the bot** (the engine and the steps below), never an answer from memory.
 
 ## Setup (only if `.venv` is missing)
 1. `py -m venv .venv`, then `.venv/Scripts/python.exe -m pip install -r requirements.txt`
@@ -55,7 +57,28 @@ Every sport: who is actually playing, late injury news, and why the line moved i
   Never guess a result. A player who didn't play is void. If a winning ticket had a void leg, ask what Hard Rock actually paid and run `placed` again with that number.
 - `betbot report` shows whether legs hit as often as promised, you against the sportsbooks, picked against rejected, and researched against math-only. `betbot log ID` shows the reasoning behind a ticket next to its results.
 - **Reviewing:** read the reasons on losing and winning legs and look for repeated mistakes, such as missed injury news. Separate bad reasoning from bad luck: a 60% leg loses 4 times in 10. Under about 100 graded legs in a group, describe patterns as hunches.
-- **Changing rules:** propose the change with its evidence and wait for a yes. Only then add it to `LESSONS.md` with the date, or edit `config.json`. Never change rules because of one ticket.
+- **Changing rules:** `LESSONS.md` is yours to update under "Automatic review". `config.json`, the monthly cap and the code still need the user's yes.
+
+## Daily paper tickets
+Practice tickets that nobody bets, so there is more to learn from. The daily task runs `betbot paper`, which pulls today's odds inside the credit budget and hands the work to a silent Claude run. Put `--paper` before every command: it keeps separate odds files, so your work never overwrites a real draft.
+
+1. `betbot --paper slate`, then `betbot --paper legs` (add `--search` as needed).
+2. Build 2 to 3 different tickets: vary the sport, leg count and style (`--style safe|balanced|long`). If only one game has odds, use `--per-game 2` or make fewer tickets.
+3. For each: `betbot --paper ticket ...`, research every leg exactly as for a real ticket, write `data/paper/notes.json` (reason, `ai_hit`, risk, sources, and the `rejected` legs), then `betbot --paper save --notes data/paper/notes.json` before drafting the next one.
+
+- Never run `betbot refresh` for paper tickets, and never `placed`, `passed` or `cashout` them. Never ask whether one was bet, or mention them as recommendations.
+- They are graded like real tickets and count in `betbot report` and `LESSONS.md`, never as money bet or against `monthly_cap`. `betbot --paper log` lists them.
+- Budget (`config.json`, `paper`): 10 credits a day including score lookups, and nothing once 150 credits are left, which are kept for real requests. Even days cover winner, spread and total for two sports; odd days one sport plus a few player props for one game. Some days score lookups leave room for only one sport.
+
+## Automatic review
+A daily check runs `betbot auto` and starts this when picks have finished. Nobody is watching, so don't ask questions.
+1. `betbot grade`, then look up everything in `betbot pending` from official results and `betbot settle` it. Leave what isn't published yet.
+2. For each finished ticket, `betbot log ID`. For every miss, and every rejected leg that hit, decide: bad research, or bad luck?
+3. Update `LESSONS.md`, one dated line per rule with its evidence:
+   - **Research misses** (something public before the game that you didn't check): add the check right away.
+   - **Patterns** (a kind of leg hitting more or less than promised): only with about 100 graded legs in that group. Before that, list it under "Hunches", which don't change picks.
+   - Remove or rewrite a rule that later results don't support. Never add a rule because one ticket lost.
+4. Send a short summary: what hit and missed, why, what changed in `LESSONS.md`, and record if asked. If a real ticket is neither placed nor passed, ask whether they bet it. Never ask about paper tickets.
 
 ## Rules
 - Hit chances, odds and payouts shown to the user come from the engine. You may mention that your own estimate differs, labeled as yours.

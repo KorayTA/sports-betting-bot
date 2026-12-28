@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from betbot import __main__ as cli
-from betbot import context, db, grade, model, nfl, odds, pricing, settings, ticket
+from betbot import context, db, grade, model, nfl, odds, paper, pricing, settings, ticket
 from tests.fake_odds import event, winner_only
 
 CFG = settings.config()
@@ -357,3 +357,125 @@ def test_injuries_use_each_games_own_week(monkeypatch):
         event("mon", "Detroit Lions", "New York Giants", "2026-12-29T01:15:00Z"),
         event("sun", "Chicago Bears", "Detroit Lions", "2027-01-03T21:25:00Z")])
     assert set(ctx["injuries"]) == {"monday guy|NYG", "sunday guy|CHI"}
+
+
+def test_auto_speaks_only_when_there_is_something_new(world, monkeypatch, capsys):
+    snap, ctx = other_sports()
+    legs = pricing.candidates(snap, ctx, CFG)
+    picks = ticket.build(legs, CFG, n=3, style="any")
+    draft = {"odds_at": NOW.isoformat(), "legs": picks, "summary": ticket.summary(picks, 10), "request": {}}
+    db.save(draft, {"legs": {x["id"]: {"reason": "r", "ai_hit": 0.6} for x in picks}}, legs, [], None)
+    monkeypatch.setattr(odds, "final_scores", lambda key: {})
+
+    def auto(*args):
+        assert cli.main(["auto", *args]) == 0
+        return capsys.readouterr().out
+
+    assert auto() == ""  # nothing has started yet
+    monkeypatch.setattr(grade, "FINISHED_AFTER", timedelta(days=-9))
+    first = auto()
+    assert "betbot pending" in first and "LESSONS.md" in first
+    assert auto() == first  # keeps asking until the job is confirmed queued
+    assert auto("--mark") == ""
+    assert auto() == ""
+    grade.settle([{"event_id": "f1", "winner": "Ann Red", "source": "https://example.com"}])
+    assert "betbot report" in auto()
+
+
+def save_paper(world, **kw):
+    legs = [x for x in legs_of(world) if not x["player"]]
+    picks = ticket.build(legs, CFG, n=3, style="any")
+    draft = {"odds_at": NOW.isoformat(), "legs": picks, "summary": ticket.summary(picks, 10), "request": {}}
+    notes = {"legs": {x["id"]: {"reason": "r", "ai_hit": 0.6} for x in picks}}
+    return db.save(draft, notes, legs, [], (picks, draft["summary"]), **kw)
+
+
+def test_paper_tickets_are_graded_but_never_count_as_bets_or_news(world, monkeypatch, capsys):
+    tid = save_paper(world, paper=True)
+    assert db.tickets() == [] and db.tickets(paper=True)[0]["id"] == tid and db.paper_today() == 1
+    for act in (lambda: db.placed(tid, 10, 30), lambda: db.passed(tid)):
+        with pytest.raises(settings.BetbotError, match="Paper"):
+            act()
+    assert db.spent_this_month() == 0
+    monkeypatch.setattr(grade, "FINISHED_AFTER", timedelta(days=-9))
+    monkeypatch.setattr(grade, "_nfl_results", lambda season: ({(17, h, a): (30, 10) for h, _, a, _ in GAMES}, {}, {}))
+    assert not any(grade.news().values())
+    assert cli.main(["auto"]) == 0 and capsys.readouterr().out == ""
+    assert grade.news(practice=True)["graded"] > 0
+    grade.news(mark=True, practice=True)
+    assert grade.news(practice=True)["graded"] == 0
+    assert grade.report()["legs"] > 0
+    assert grade.report()["money"]["tickets"] == 0
+
+
+def test_old_database_gets_the_paper_column_without_losing_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DATA", tmp_path)
+    import sqlite3
+    con = sqlite3.connect(tmp_path / "bets.db")
+    con.executescript(db.SCHEMA)
+    con.execute("INSERT INTO tickets (created_at) VALUES (?)", (db.now(),))
+    con.commit()
+    con.close()
+    assert [t["paper"] for t in db.tickets()] == [0]
+
+
+def test_credit_budget_and_reserve(world, monkeypatch):
+    limits = CFG["paper"]
+    monkeypatch.setattr(odds, "credits_left", lambda: 400)
+    assert paper.room() == limits["daily_credits"]
+    paper.spend(7)
+    assert paper.room() == limits["daily_credits"] - 7
+    monkeypatch.setattr(odds, "credits_left", lambda: limits["reserve"] + 1)
+    assert paper.room() == 1
+    monkeypatch.setattr(odds, "credits_left", lambda: limits["reserve"] - 50)
+    assert paper.room() == 0
+    monkeypatch.setattr(odds, "credits_left", lambda: None)
+    assert paper.room() == 0
+
+
+def test_paper_only_scores_respect_budget_and_are_reused(world, monkeypatch):
+    calls = []
+    monkeypatch.setattr(odds, "final_scores", lambda key: calls.append(key) or {"g": (1, 0)})
+    monkeypatch.setattr(odds, "credits_left", lambda: 10)
+    old = [{"event_id": "g", "kickoff": (NOW - timedelta(days=1)).isoformat()}]
+    with pytest.raises(settings.BetbotError):
+        paper.scores("basketball_nba", old, real=False)
+    assert paper.scores("basketball_nba", old, real=True) == {"g": (1, 0)}
+    paper.scores("basketball_nba", old, real=False)
+    assert calls == ["basketball_nba"] and paper.spent_today() == paper.SCORES_COST
+
+
+@pytest.mark.parametrize("day", range(20))
+def test_paper_plan_never_exceeds_budget(day):
+    found = {n: [{"id": f"{n}{i}", "sport": n} for i in range(3)] for n in ("nfl", "nba", "nhl", "ufc")}
+    for budget in range(0, 11):
+        events, props, cost = paper._choose(found, budget, day)
+        names = {e["sport"] for e in events}
+        assert cost <= budget
+        assert cost == sum(len(odds.sport(n)["main"]) for n in names) + sum(map(len, props.values()))
+
+
+def test_paper_run_uses_its_own_files_and_stays_within_budget(world, monkeypatch, capsys):
+    snap, ctx, tmp = world
+    before = odds.SNAPSHOT.read_text()
+    start = (NOW + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    monkeypatch.setattr(paper, "today", lambda: odds.bet_date(NOW + timedelta(minutes=30)))
+    monkeypatch.setattr(odds, "credits_left", lambda: 400)
+    monkeypatch.setattr(odds, "check", lambda: ["nba"])
+    monkeypatch.setattr(odds, "upcoming", lambda name, days: [{"id": "n1", "sport": "nba", "sport_key": "basketball_nba",
+                        "home_team": "Home", "away_team": "Away", "commence_time": start}])
+    pulls = []
+
+    def fake_refresh(events, quick, props):
+        pulls.append(props)
+        out = {"fetched_at": NOW.isoformat(), "events": events, "credits_left": "397", "failed": []}
+        settings.write_json(odds.SNAPSHOT, out)
+        return out
+
+    monkeypatch.setattr(odds, "refresh", fake_refresh)
+    for _ in range(2):
+        assert cli.main(["paper"]) == 0
+        assert "paper tickets" in capsys.readouterr().out
+    assert len(pulls) == 1 and paper.spent_today() <= CFG["paper"]["daily_credits"]
+    assert odds.SNAPSHOT.read_text() == before and (tmp / "paper" / "odds_latest.json").exists()
+    assert cli.main(["--paper", "refresh"]) == 1
