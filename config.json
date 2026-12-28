@@ -1,0 +1,58 @@
+{
+  "default_stake": 10,
+  "monthly_cap": 50,
+  "default_sports": ["nfl"],
+  "region": "us",
+  "min_books": 3,
+  "max_legs_per_game": 1,
+  "max_credits_per_refresh": 120,
+  "sports": {
+    "nfl": {
+      "key": "americanfootball_nfl",
+      "main": ["h2h", "spreads", "totals"],
+      "props": ["alternate_spreads", "player_pass_yds", "player_rush_yds", "player_reception_yds",
+                "player_receptions", "player_anytime_td", "player_reception_yds_alternate", "player_rush_yds_alternate"]
+    },
+    "ncaaf": {"key": "americanfootball_ncaaf", "main": ["h2h", "spreads", "totals"], "props": ["alternate_spreads"]},
+    "nba": {
+      "key": "basketball_nba",
+      "main": ["h2h", "spreads", "totals"],
+      "props": ["alternate_spreads", "player_points", "player_rebounds", "player_assists", "player_threes",
+                "player_points_rebounds_assists", "player_points_alternate"]
+    },
+    "ncaab": {"key": "basketball_ncaab", "main": ["h2h", "spreads", "totals"], "props": []},
+    "wnba": {
+      "key": "basketball_wnba",
+      "main": ["h2h", "spreads", "totals"],
+      "props": ["player_points", "player_rebounds", "player_assists"]
+    },
+    "nhl": {
+      "key": "icehockey_nhl",
+      "main": ["h2h", "spreads", "totals"],
+      "props": ["player_shots_on_goal", "player_points", "player_goal_scorer_anytime"]
+    },
+    "mlb": {
+      "key": "baseball_mlb",
+      "main": ["h2h", "spreads", "totals"],
+      "props": ["pitcher_strikeouts", "batter_hits", "batter_total_bases", "batter_home_runs"]
+    },
+    "ufc": {"key": "mma_mixed_martial_arts", "main": ["h2h", "totals"], "props": []},
+    "boxing": {"key": "boxing_boxing", "main": ["h2h", "totals"], "props": []},
+    "epl": {"key": "soccer_epl", "main": ["h2h", "spreads", "totals"], "props": []},
+    "ucl": {"key": "soccer_uefa_champs_league", "main": ["h2h", "spreads", "totals"], "props": []},
+    "mls": {"key": "soccer_usa_mls", "main": ["h2h", "spreads", "totals"], "props": []}
+  },
+  "one_sided_margin": {
+    "player_anytime_td": 0.18,
+    "player_goal_scorer_anytime": 0.18,
+    "batter_home_runs": 0.18,
+    "default": 0.07
+  },
+  "price_bands": {
+    "safe": [-500, -250],
+    "balanced": [-300, -140],
+    "long": [-150, 150],
+    "any": [-500, 150]
+  },
+  "model_weight": 0.25
+}
